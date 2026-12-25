@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "codex-image-generator"
-version = "0.1.2"
+version = "0.2.0"
 description = "MCP server for image generation via codex-proxy"
 readme = "README.md"
 license = { text = "MIT" }

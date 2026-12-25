@@ -1,6 +1,6 @@
 # Codex Image Generator
 
-通过 codex-proxy 提供图片生成能力的 MCP 服务。
+通过支持 OpenAI Images API 的代理提供图片生成和编辑能力。单张和批量默认请求 `gpt-image-2.6-sunburst`。纯提示词走 `/images/generations`，带参考图走 `/images/edits`。
 
 ## 给 AI 助手的说明
 
@@ -23,8 +23,8 @@ pipx install git+https://github.com/nameLogen/codex-image-generator.git
 CODEX_PROXY_URL=http://<codex-proxy地址>:8080/v1
 CODEX_PROXY_API_KEY=<proxy的apikey>
 
-# 可选，默认 gpt-6.1-sol
-CODEX_PROXY_MODEL=gpt-6.1-sol
+# 可选，默认 gpt-image-2.6-sunburst（也可填写 gpt-image-2.6-flare）
+CODEX_PROXY_MODEL=gpt-image-2.6-sunburst
 ```
 
 3. **写入 Codex MCP 配置**：
@@ -41,6 +41,7 @@ type = "stdio"
 command = 'uvx'
 args = ['--from', 'git+https://github.com/nameLogen/codex-image-generator.git', 'codex-image-generator']
 startup_timeout_sec = 120
+tool_timeout_sec = 1200
 ```
 
 4. **提醒用户重启 Codex**，之后在对话中说「生成一张 xxx 图片」即可使用。
@@ -78,8 +79,8 @@ set CODEX_PROXY_API_KEY=codex-proxy-xxx
 export CODEX_PROXY_URL=http://10.10.17.52:8080/v1
 export CODEX_PROXY_API_KEY=codex-proxy-xxx
 
-# 可选：指定图片生成模型，默认 gpt-6.1-sol
-export CODEX_PROXY_MODEL=gpt-6.1-sol
+# 可选：指定图片生成模型，默认 gpt-image-2.6-sunburst
+export CODEX_PROXY_MODEL=gpt-image-2.6-sunburst
 ```
 
 然后写入 Codex 配置：
@@ -97,7 +98,10 @@ codex-image-generator --write-config
 type = "stdio"
 command = 'codex-image-generator'
 startup_timeout_sec = 120
+tool_timeout_sec = 1200
 ```
+
+已有 MCP 配置请在服务段落中补上 `tool_timeout_sec = 1200`。工具本身给每次调用 1080 秒总预算（含排队和重试），单次 HTTP 请求最多 300 秒。
 
 ## 使用
 
@@ -107,8 +111,9 @@ startup_timeout_sec = 120
 
 ## 前提条件
 
-- codex-proxy 已部署并可通过 `CODEX_PROXY_URL` 访问
-- 连接的 OpenAI 账号为 ChatGPT Plus 及以上（free 账号不支持图片生成）
+- `CODEX_PROXY_URL` 指向支持所选模型的 Images API（例如以 `/v1` 结尾的地址）
+- 代理应在 JSON 响应的 `model` 字段报告实际模型。型号缺失或不匹配时，工具会报错并拒绝保存，重试也始终使用请求中的同一模型
+- 如果代理只接受 `standard` 或 `hd`，需要更新代理以支持 GPT Image 质量参数。配置中的模型名和成功返回的图片无法单独证明上游实际运行了该模型
 
 ## 支持参数
 
@@ -116,8 +121,28 @@ startup_timeout_sec = 120
 
 - `prompt`（必填）：图片生成提示词
 - `size`（可选）：图片尺寸，默认 `1024x1024`
-- `output_path`（可选）：输出路径，默认 `output.png`
-- `reference_image_paths`（可选）：本地参考图路径列表，支持 PNG、JPEG、WebP 和非动画 GIF，可传入多张图片
+- `output_path`（可选）：输出路径，省略时自动生成唯一文件名；指定的路径已存在时会报错
+- `quality`（可选）：`auto`、`low`、`medium`、`high`、`xhigh` 或 `max`，默认 `high`，具体支持范围取决于模型和代理
+- `reference_image_paths`（可选）：最多 16 个本地参考图路径，支持 PNG、JPEG 和 WebP
+
+另外提供 `generate_images` 批量工具，一次传入 1–20 个 `prompts`。同一 MCP 服务进程里的所有单张和批量调用共享 20 路并发，每批还可以用 `max_parallel` 设置更小的上限。用 `output_paths` 指定每张图的路径，或用 `output_dir` 和 `filename_prefix` 生成带批次 ID 的唯一文件名。已有文件会保留，重复的输出路径会拒绝执行。网络错误、超时、429 和 5xx 最多重试两次，批量结果按输入顺序显示每张图的路径或错误。
+
+批量生成示例：
+
+```json
+{
+  "prompts": [
+    "同一角色，雨夜东京街头，电影感写实摄影",
+    "同一角色，晴天海边，电影感写实摄影",
+    "同一角色，雪山木屋，电影感写实摄影"
+  ],
+  "size": "1536x1024",
+  "quality": "high",
+  "output_dir": "/tmp/image-variants",
+  "filename_prefix": "scene",
+  "max_parallel": 3
+}
+```
 
 例如，参考一张图片的风格和另一张图片的构图：
 
@@ -129,7 +154,7 @@ startup_timeout_sec = 120
 }
 ```
 
-参考图必须在 MCP 服务所在机器上可读取，建议使用绝对路径；相对路径以服务进程的工作目录为基准。图片会被读取并以 Base64 数据随请求发送给 codex-proxy，需要代理及上游模型支持 Responses API 的 `input_image` 输入，格式参见 [OpenAI 官方图片生成文档](https://developers.openai.com/api/docs/guides/image-generation)。不传此参数时仍按原来的方式生成图片。
+参考图必须在 MCP 服务所在机器上可读取，建议使用绝对路径；相对路径以服务进程的工作目录为基准。参考图会按输入顺序随 multipart 请求发送给代理。详见 [OpenAI Images API 编辑文档](https://developers.openai.com/api/reference/resources/images/methods/edit)。
 
 ## 发布
 

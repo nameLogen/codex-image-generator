@@ -1,17 +1,26 @@
 #!/usr/bin/env python3
-"""Codex 可用的 MCP 图片生成工具，通过 codex-proxy 调用 image_generation。"""
+"""通过 codex-proxy 的 Images API 生成和编辑图片的 MCP 工具。"""
 
 import argparse
+import asyncio
 import base64
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
 import json
 import os
+import random
+import re
 import sys
+import tempfile
+import threading
+import time
 from pathlib import Path
+from uuid import uuid4
 
 import httpx
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
-from mcp.types import TextContent, Tool
+from mcp.types import CallToolResult, TextContent, Tool
 
 
 # 默认 Codex 配置路径
@@ -38,8 +47,28 @@ def get_proxy_config():
     return base_url.rstrip("/"), api_key
 
 
-# 图片生成使用的模型，可通过环境变量覆盖
-DEFAULT_MODEL = "gpt-6.1-sol"
+# 图片生成使用的模型，可通过环境变量覆盖。
+# gpt-image-2.6-sunburst / gpt-image-2.6-flare 为当前最新模型；默认使用
+# sunburst，若需要 flare 或代理内部别名，可设置 CODEX_PROXY_MODEL 覆盖。
+DEFAULT_MODEL = "gpt-image-2.6-sunburst"
+MAX_PARALLEL_IMAGES = 20
+IMAGE_REQUEST_SLOTS = threading.BoundedSemaphore(MAX_PARALLEL_IMAGES)
+MAX_RETRIES = 2
+REQUEST_TIMEOUT_SECONDS = 300
+JOB_TIMEOUT_SECONDS = 1080
+MCP_TOOL_TIMEOUT_SECONDS = 1200
+VALID_QUALITIES = ("auto", "low", "medium", "high", "xhigh", "max")
+SIZE_PATTERN = re.compile(r"^(?:auto|[1-9]\d{2,4}x[1-9]\d{2,4})$")
+
+
+@dataclass(frozen=True)
+class ImageResult:
+    output_path: str
+    revised_prompt: str
+    model: str
+
+
+ReferenceImage = tuple[str, bytes, str]
 
 
 def get_model():
@@ -47,90 +76,288 @@ def get_model():
     return os.environ.get("CODEX_PROXY_MODEL", DEFAULT_MODEL).strip() or DEFAULT_MODEL
 
 
+def _validate_prompt(prompt: str) -> str:
+    if not isinstance(prompt, str) or not prompt.strip():
+        raise ValueError("prompt 必须是非空字符串")
+    return prompt.strip()
+
+
+def _validate_size(size: str) -> str:
+    if not isinstance(size, str) or not SIZE_PATTERN.fullmatch(size.strip()):
+        raise ValueError("size 必须是 auto 或类似 1024x1024 的尺寸")
+    return size.strip()
+
+
+def _validate_quality(quality: str) -> str:
+    if not isinstance(quality, str) or quality.strip().lower() not in VALID_QUALITIES:
+        raise ValueError(f"quality 必须是 {'、'.join(VALID_QUALITIES)}")
+    return quality.strip().lower()
+
+
+def _prepare_reference_images(reference_image_paths: list[str] | None) -> list[ReferenceImage]:
+    """批量任务共享参考图的文件内容。"""
+    if reference_image_paths is None:
+        return []
+    if not isinstance(reference_image_paths, list):
+        raise ValueError("reference_image_paths 必须是本地图片路径列表")
+
+    if len(reference_image_paths) > 16:
+        raise ValueError("最多可传入 16 张参考图")
+    mime_types = {
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".webp": "image/webp",
+    }
+    images = []
+    for image_path in reference_image_paths:
+        if not isinstance(image_path, str) or not image_path.strip():
+            raise ValueError("参考图路径必须是非空字符串")
+        path = Path(image_path).expanduser()
+        mime_type = mime_types.get(path.suffix.lower())
+        if mime_type is None:
+            raise ValueError(f"不支持的参考图格式: {path}，请使用 PNG、JPEG 或 WebP")
+        if not path.is_file() and path.exists():
+            raise ValueError(f"参考图必须是普通文件: {path}")
+        image_bytes = path.read_bytes()
+        if not image_bytes:
+            raise ValueError(f"参考图文件为空: {path}")
+        images.append((path.name, image_bytes, mime_type))
+    return images
+
+
+async def _fetch_image(
+    prompt: str,
+    size: str,
+    quality: str,
+    reference_images: list[ReferenceImage],
+    deadline: float,
+) -> tuple[bytes, str, str]:
+    base_url, api_key = get_proxy_config()
+    model = get_model()
+    payload = {
+        "model": model,
+        "prompt": prompt,
+        "size": size,
+        "quality": quality,
+        "output_format": "png",
+    }
+    if reference_images:
+        url = f"{base_url}/images/edits"
+        request_args = {"data": payload, "files": [("image[]", image) for image in reference_images]}
+    else:
+        url = f"{base_url}/images/generations"
+        request_args = {"json": payload}
+
+    headers = {"Authorization": f"Bearer {api_key}", "Accept": "application/json"}
+    async with httpx.AsyncClient(
+        headers=headers, timeout=httpx.Timeout(REQUEST_TIMEOUT_SECONDS, connect=10), trust_env=False
+    ) as client:
+        for attempt in range(MAX_RETRIES + 1):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("生图工具达到总时限")
+            delay = 2**attempt + random.uniform(0, 1)
+            try:
+                response = await asyncio.wait_for(
+                    client.post(url, **request_args),
+                    timeout=min(REQUEST_TIMEOUT_SECONDS, remaining),
+                )
+            except (asyncio.TimeoutError, httpx.TransportError) as exc:
+                failure = f"代理请求失败 ({type(exc).__name__})"
+            else:
+                if response.is_success:
+                    return _parse_image_response(response, model)
+                failure = _image_http_error(response)
+                if response.status_code != 429 and not 500 <= response.status_code < 600:
+                    raise RuntimeError(failure)
+                retry_after = response.headers.get("Retry-After", "")
+                if retry_after.isascii() and retry_after.isdecimal() and len(retry_after) < 10:
+                    delay = max(delay, int(retry_after))
+            if attempt == MAX_RETRIES or time.monotonic() + delay >= deadline:
+                break
+            await asyncio.sleep(delay)
+
+    raise RuntimeError(f"{model} 生图失败: {failure}")
+
+
+def _image_http_error(response: httpx.Response) -> str:
+    try:
+        error = response.json()["error"]
+        code = error.get("code")
+        message = error.get("message")
+    except (ValueError, KeyError, TypeError, AttributeError):
+        code = None
+        message = None
+    detail = f" ({code})" if isinstance(code, str) and re.fullmatch(r"[\w.-]{1,80}", code) else ""
+    if (
+        response.status_code == 400
+        and code == "invalid_request"
+        and isinstance(message, str)
+        and "invalid_enum_value" in message
+        and '"quality"' in message
+        and "Expected 'standard' | 'hd'" in message
+    ):
+        detail += "，代理只接受旧版质量参数 standard/hd，请更新代理以支持 GPT Image 质量参数"
+    return f"Images API 返回 HTTP {response.status_code}{detail}"
+
+
+def _parse_image_response(response: httpx.Response, model: str) -> tuple[bytes, str, str]:
+    try:
+        body = response.json()
+    except ValueError as exc:
+        raise RuntimeError("Images API 返回了无效的 JSON") from exc
+    if not isinstance(body, dict):
+        raise RuntimeError("Images API 返回了无效的图片结果")
+    reported = body.get("model")
+    if not isinstance(reported, str) or not reported.strip():
+        raise RuntimeError(f"代理未报告实际生图模型，无法验证 {model}，已拒绝保存")
+    if reported != model and not re.fullmatch(re.escape(model) + r"-\d{4}-\d{2}-\d{2}", reported):
+        reported_label = reported if re.fullmatch(r"[\w.:-]{1,120}", reported) else "无效的模型 ID"
+        raise RuntimeError(f"生图模型不匹配，请求 {model}，代理返回 {reported_label}，已拒绝保存")
+
+    try:
+        item = body["data"][0]
+        image_bytes = base64.b64decode(item["b64_json"], validate=True)
+    except (KeyError, IndexError, TypeError, ValueError) as exc:
+        raise RuntimeError("Images API 未返回有效的 Base64 图片") from exc
+    if not image_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise RuntimeError("Images API 未返回请求的 PNG 格式")
+    revised = item.get("revised_prompt")
+    return image_bytes, revised if isinstance(revised, str) else "", reported
+
+
+def _request_image(
+    prompt: str,
+    size: str,
+    quality: str,
+    destination: Path,
+    reference_images: list[ReferenceImage],
+    deadline: float,
+) -> ImageResult:
+    if not IMAGE_REQUEST_SLOTS.acquire(timeout=max(0, deadline - time.monotonic())):
+        raise TimeoutError("等待生图并发槽位超时")
+    try:
+        if destination.exists() or destination.is_symlink():
+            raise FileExistsError(f"输出路径已存在: {destination}")
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        image, revised_prompt, model = asyncio.run(
+            _fetch_image(prompt, size, quality, reference_images, deadline)
+        )
+        temp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=destination.parent, suffix=".tmp", delete=False) as file:
+                temp_path = Path(file.name)
+                file.write(image)
+                file.flush()
+                os.fsync(file.fileno())
+            # 原子发布，目标已存在时 link 失败。replace 会覆盖并发任务的结果。
+            os.link(temp_path, destination)
+        finally:
+            if temp_path is not None:
+                temp_path.unlink(missing_ok=True)
+        return ImageResult(str(destination), revised_prompt, model)
+    finally:
+        IMAGE_REQUEST_SLOTS.release()
+
+
+def _output_destination(path: str) -> Path:
+    if not isinstance(path, str) or not path.strip():
+        raise ValueError("输出路径必须是非空字符串")
+    destination = Path(path).expanduser()
+    return destination.parent.resolve() / destination.name
+
+
+def _generate_single(
+    prompt: str,
+    size: str = "1024x1024",
+    output_path: str | None = None,
+    reference_image_paths: list[str] | None = None,
+    quality: str = "high",
+) -> ImageResult:
+    deadline = time.monotonic() + JOB_TIMEOUT_SECONDS
+    prompt = _validate_prompt(prompt)
+    size = _validate_size(size)
+    quality = _validate_quality(quality)
+    if output_path is None:
+        output_path = f"output_{uuid4().hex[:12]}.png"
+    destination = _output_destination(output_path)
+    reference_images = _prepare_reference_images(reference_image_paths)
+    return _request_image(prompt, size, quality, destination, reference_images, deadline)
+
+
 def generate_image(
     prompt: str,
     size: str = "1024x1024",
-    output_path: str = "output.png",
+    output_path: str | None = None,
     reference_image_paths: list[str] | None = None,
-):
-    base_url, api_key = get_proxy_config()
-    url = f"{base_url}/responses"
+    quality: str = "high",
+) -> tuple[str, str]:
+    result = _generate_single(prompt, size, output_path, reference_image_paths, quality)
+    return result.output_path, result.revised_prompt
 
-    content = prompt
-    if reference_image_paths is not None and not isinstance(reference_image_paths, list):
-        raise ValueError("reference_image_paths 必须是本地图片路径列表")
-    if reference_image_paths:
-        content = [{"type": "input_text", "text": prompt}]
-        mime_types = {
-            ".png": "image/png",
-            ".jpg": "image/jpeg",
-            ".jpeg": "image/jpeg",
-            ".webp": "image/webp",
-            ".gif": "image/gif",
-        }
-        for image_path in reference_image_paths:
-            if not isinstance(image_path, str) or not image_path.strip():
-                raise ValueError("参考图路径必须是非空字符串")
-            path = Path(image_path).expanduser()
-            mime_type = mime_types.get(path.suffix.lower())
-            if mime_type is None:
-                raise ValueError(f"不支持的参考图格式: {path}，请使用 PNG、JPEG、WebP 或非动画 GIF")
-            image_bytes = path.read_bytes()
-            if not image_bytes:
-                raise ValueError(f"参考图文件为空: {path}")
-            encoded_image = base64.b64encode(image_bytes).decode("ascii")
-            content.append({
-                "type": "input_image",
-                "image_url": f"data:{mime_type};base64,{encoded_image}",
-            })
 
-    payload = {
-        "model": get_model(),
-        "stream": True,
-        "input": [{"role": "user", "content": content}],
-        "tools": [{"type": "image_generation", "size": size}],
-    }
+def generate_images(
+    prompts: list[str],
+    size: str = "1024x1024",
+    output_paths: list[str] | None = None,
+    output_dir: str = ".",
+    filename_prefix: str = "generated",
+    reference_image_paths: list[str] | None = None,
+    max_parallel: int = MAX_PARALLEL_IMAGES,
+    quality: str = "high",
+) -> list[dict]:
+    """并行生成多张图片；单个任务失败不会丢失其他已完成结果。"""
+    deadline = time.monotonic() + JOB_TIMEOUT_SECONDS
+    if not isinstance(prompts, list) or not prompts or len(prompts) > MAX_PARALLEL_IMAGES:
+        raise ValueError(f"prompts 必须是 1 到 {MAX_PARALLEL_IMAGES} 个提示词的列表")
+    prompts = [_validate_prompt(prompt) for prompt in prompts]
+    size = _validate_size(size)
+    quality = _validate_quality(quality)
+    if not isinstance(max_parallel, int) or isinstance(max_parallel, bool) or not 1 <= max_parallel <= MAX_PARALLEL_IMAGES:
+        raise ValueError(f"max_parallel 必须是 1 到 {MAX_PARALLEL_IMAGES} 的整数")
 
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json",
-    }
+    if output_paths is not None:
+        if not isinstance(output_paths, list) or len(output_paths) != len(prompts):
+            raise ValueError("output_paths 必须与 prompts 数量相同")
+        destinations = [_output_destination(path) for path in output_paths]
+        if len({path.resolve() for path in destinations}) != len(destinations):
+            raise ValueError("output_paths 不能包含重复路径")
+    else:
+        if not isinstance(output_dir, str) or not output_dir.strip():
+            raise ValueError("output_dir 必须是非空字符串")
+        if not isinstance(filename_prefix, str) or not filename_prefix.strip() or Path(filename_prefix).name != filename_prefix:
+            raise ValueError("filename_prefix 必须是非空文件名片段，不能包含路径")
+        output_root = Path(output_dir).expanduser().resolve()
+        batch_id = uuid4().hex[:12]
+        destinations = [
+            output_root / f"{filename_prefix}_{batch_id}_{index:02d}.png"
+            for index in range(1, len(prompts) + 1)
+        ]
 
-    image_b64 = None
-    revised_prompt = None
+    reference_images = _prepare_reference_images(reference_image_paths)
+    results = [None] * len(prompts)
 
-    with httpx.stream("POST", url, json=payload, headers=headers, timeout=300) as response:
-        response.raise_for_status()
-        for line in response.iter_lines():
-            if not line.startswith("data: "):
-                continue
+    def worker(index: int) -> dict:
+        try:
+            image = _request_image(
+                prompts[index], size, quality, destinations[index], reference_images, deadline
+            )
+            return {
+                "index": index,
+                "output_path": image.output_path,
+                "revised_prompt": image.revised_prompt,
+                "model": image.model,
+            }
+        except (OSError, RuntimeError, ValueError, httpx.InvalidURL) as exc:
+            return {"index": index, "error": f"{type(exc).__name__}: {exc}"}
 
-            data_str = line[6:].strip()
-            if data_str == "[DONE]":
-                break
-
-            try:
-                data = json.loads(data_str)
-            except json.JSONDecodeError:
-                continue
-
-            if data.get("type") == "response.output_item.done":
-                item = data.get("item", {})
-                if item.get("type") == "image_generation_call":
-                    image_b64 = item.get("result")
-                    revised_prompt = item.get("revised_prompt")
-
-    if not image_b64:
-        raise RuntimeError("未从 codex-proxy 响应中获取到图片数据")
-
-    output_path = Path(output_path)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-
-    image_bytes = base64.b64decode(image_b64)
-    with open(output_path, "wb") as f:
-        f.write(image_bytes)
-
-    return str(output_path.resolve()), revised_prompt or ""
+    with ThreadPoolExecutor(max_workers=min(max_parallel, len(prompts))) as executor:
+        future_to_index = {executor.submit(worker, index): index for index in range(len(prompts))}
+        for future in as_completed(future_to_index):
+            index = future_to_index[future]
+            results[index] = future.result()
+    return results
 
 
 def build_mcp_config():
@@ -139,19 +366,19 @@ def build_mcp_config():
     is_script_invocation = script_path.suffix.lower() in (".py", ".pyw")
 
     if is_script_invocation:
-        command = "python"
-        args_line = f"args = ['{script_path}']"
+        command = sys.executable
+        args_line = f"args = {json.dumps([str(script_path)], ensure_ascii=False)}"
     else:
         command = "codex-image-generator"
         args_line = ""
 
     config = f"""[{TOOL_SECTION}]
 type = "stdio"
-command = '{command}'
+command = {json.dumps(command, ensure_ascii=False)}
 """
     if args_line:
         config += args_line + "\n"
-    config += "startup_timeout_sec = 120\n"
+    config += f"startup_timeout_sec = 120\ntool_timeout_sec = {MCP_TOOL_TIMEOUT_SECONDS}\n"
     return config
 
 
@@ -170,8 +397,8 @@ def write_codex_config():
     existing = CODEX_CONFIG_PATH.read_text(encoding="utf-8")
 
     if f"[{TOOL_SECTION}]" in existing:
-        print(f"配置已存在，无需写入: {CODEX_CONFIG_PATH}")
-        print("当前配置：")
+        print(f"配置已存在: {CODEX_CONFIG_PATH}")
+        print("保留现有配置。请确认工具超时与以下模板一致：")
         print(config_text)
         return
 
@@ -192,12 +419,13 @@ async def list_tools():
     return [
         Tool(
             name="generate_image",
-            description="通过 codex-proxy 生成图片并保存到本地文件，可传入本地图片作为参考",
+            description="高质量生成一张图片并保存到本地文件，可传入本地参考图；默认使用 high 质量并自动重试",
             inputSchema={
                 "type": "object",
                 "properties": {
                     "prompt": {
                         "type": "string",
+                        "minLength": 1,
                         "description": "图片生成提示词",
                     },
                     "size": {
@@ -207,41 +435,117 @@ async def list_tools():
                     },
                     "output_path": {
                         "type": "string",
-                        "description": "输出图片路径，默认 output.png",
-                        "default": "output.png",
+                        "description": "显式指定图片保存路径，已有文件会报错；省略时自动生成唯一文件名",
+                    },
+                    "quality": {
+                        "type": "string",
+                        "enum": list(VALID_QUALITIES),
+                        "description": "生成质量，默认 high；高质量通常更适合最终成图",
+                        "default": "high",
                     },
                     "reference_image_paths": {
                         "type": "array",
                         "items": {"type": "string", "minLength": 1},
-                        "description": "可选的本地参考图路径列表，建议使用绝对路径；支持 PNG、JPEG、WebP 和非动画 GIF。图片必须在 MCP 服务所在机器上可读取",
+                        "maxItems": 16,
+                        "description": "可选的本地参考图路径列表，建议使用绝对路径；支持 PNG、JPEG、WebP。图片必须在 MCP 服务所在机器上可读取",
                     },
                 },
                 "required": ["prompt"],
             },
-        )
+        ),
+        Tool(
+            name="generate_images",
+            description="并行生成 1 到 20 张图片。所有调用共享 20 路并发；单张失败不会影响其他结果",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "prompts": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": MAX_PARALLEL_IMAGES,
+                        "items": {"type": "string", "minLength": 1},
+                        "description": "提示词列表；想生成同一提示词的多个变体时可重复传入同一个提示词",
+                    },
+                    "size": {
+                        "type": "string",
+                        "description": "图片尺寸，例如 1024x1024、1024x1536、2048x2048、3840x2160",
+                        "default": "1024x1024",
+                    },
+                    "quality": {
+                        "type": "string",
+                        "enum": list(VALID_QUALITIES),
+                        "description": "生成质量，默认 high",
+                        "default": "high",
+                    },
+                    "output_paths": {
+                        "type": "array",
+                        "items": {"type": "string", "minLength": 1},
+                        "description": "可选的逐张输出路径，数量须与 prompts 相同，已有文件会报错；省略时按批次自动生成唯一文件名",
+                    },
+                    "output_dir": {
+                        "type": "string",
+                        "description": "未传 output_paths 时的输出目录，默认当前目录",
+                        "default": ".",
+                    },
+                    "filename_prefix": {
+                        "type": "string",
+                        "description": "自动命名的文件名前缀，默认 generated",
+                        "default": "generated",
+                    },
+                    "max_parallel": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_PARALLEL_IMAGES,
+                        "description": "并发数上限，默认 20；代理限流时可调低",
+                        "default": MAX_PARALLEL_IMAGES,
+                    },
+                    "reference_image_paths": {
+                        "type": "array",
+                        "items": {"type": "string", "minLength": 1},
+                        "maxItems": 16,
+                        "description": "可选的本地参考图路径列表；同一批任务共享这些参考图",
+                    },
+                },
+                "required": ["prompts"],
+            },
+        ),
     ]
 
 
 @app.call_tool()
 async def call_tool(name: str, arguments: dict):
-    if name != "generate_image":
+    if name not in {"generate_image", "generate_images"}:
         raise ValueError(f"未知工具: {name}")
 
-    prompt = arguments["prompt"]
-    size = arguments.get("size", "1024x1024")
-    output_path = arguments.get("output_path", "output.png")
-    reference_image_paths = arguments.get("reference_image_paths")
-
-    saved_path, revised_prompt = generate_image(
-        prompt, size, output_path, reference_image_paths=reference_image_paths
-    )
-
-    return [
-        TextContent(
-            type="text",
-            text=f"图片已生成并保存到: {saved_path}\n改写后提示词: {revised_prompt}",
+    if name == "generate_image":
+        result = await asyncio.to_thread(_generate_single, **arguments)
+        text = (
+            f"图片已生成并保存到: {result.output_path}\n"
+            f"代理报告的生图模型: {result.model}"
         )
-    ]
+        if result.revised_prompt:
+            text += f"\n改写后提示词: {result.revised_prompt}"
+    else:
+        results = await asyncio.to_thread(generate_images, **arguments)
+        successes = sum("output_path" in result for result in results)
+        lines = [f"批量生图完成：成功 {successes} 张，失败 {len(results) - successes} 张。"]
+        for result in results:
+            index = result["index"] + 1
+            if "error" in result:
+                lines.append(f"[{index}] 失败: {result['error']}")
+                continue
+            lines.append(
+                f"[{index}] {result['output_path']}\n"
+                f"代理报告的生图模型: {result['model']}"
+            )
+            if result["revised_prompt"]:
+                lines.append(f"改写后提示词: {result['revised_prompt']}")
+        return CallToolResult(
+            content=[TextContent(type="text", text="\n".join(lines))],
+            isError=successes == 0,
+        )
+
+    return [TextContent(type="text", text=text)]
 
 
 async def run_mcp_server():
@@ -270,8 +574,6 @@ def main():
     if args.write_config:
         write_codex_config()
         return
-
-    import asyncio
 
     asyncio.run(run_mcp_server())
 
