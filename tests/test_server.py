@@ -1,6 +1,7 @@
 import asyncio
 import base64
 from concurrent.futures import ThreadPoolExecutor
+import json
 import tempfile
 import threading
 import time
@@ -30,7 +31,11 @@ class GenerateImageTests(unittest.TestCase):
         config = patch.object(server, "get_proxy_config", return_value=("http://proxy/v1", "test-key"))
         config.start()
         self.addCleanup(config.stop)
-        environment = patch.dict("os.environ", {"CODEX_PROXY_MODEL": ""})
+        environment = patch.dict("os.environ", {
+            "CODEX_PROXY_MODEL": "",
+            "CODEX_PROXY_TRUST_ENV": "",
+            "CODEX_PROXY_ALLOW_MISSING_MODEL": "",
+        })
         environment.start()
         self.addCleanup(environment.stop)
         post = patch.object(httpx.AsyncClient, "post")
@@ -199,6 +204,100 @@ class GenerateImageTests(unittest.TestCase):
             result = server._generate_single("test", output_path=str(self.output))
         self.assertEqual(result.model, "gpt-image-2.6-sunburst-2026-11-04")
 
+    def test_missing_model_opt_in_is_reported_for_single_and_batch(self):
+        self.post.return_value = self.image_response(None)
+        with patch.dict("os.environ", {"CODEX_PROXY_ALLOW_MISSING_MODEL": "1"}):
+            single = asyncio.run(server.call_tool("generate_image", {
+                "prompt": "test", "output_path": str(self.output),
+            }))
+            batch = asyncio.run(server.call_tool("generate_images", {
+                "prompts": ["first", "second"], "output_dir": str(self.root),
+            }))
+        self.assertIn("实际模型未验证", single[0].text)
+        self.assertFalse(batch.isError)
+        self.assertEqual(batch.content[0].text.count("实际模型未验证"), 2)
+        self.assertEqual(self.output.read_bytes(), PNG)
+
+    def test_missing_model_opt_in_rejects_invalid_model_and_image(self):
+        valid = self.image_response(None).json()
+        invalid_responses = [
+            ({**valid, "model": model}, "已拒绝保存")
+            for model in (None, "", 123, "gpt-image-2.6-flare")
+        ]
+        invalid_responses.extend([
+            ({"data": [{"b64_json": "!invalid!"}]}, "Base64"),
+            ({"data": [{"b64_json": "bm90LWEtaW1hZ2U="}]}, "PNG"),
+        ])
+        with patch.dict("os.environ", {"CODEX_PROXY_ALLOW_MISSING_MODEL": "1"}):
+            for body, message in invalid_responses:
+                with self.subTest(body=body), self.assertRaisesRegex(RuntimeError, message):
+                    self.post.return_value = httpx.Response(200, json=body)
+                    server.generate_image("test", output_path=str(self.output))
+                self.assertFalse(self.output.exists())
+
+    def test_legacy_validator_retries_generations_with_hd_and_same_model(self):
+        legacy_error = httpx.Response(400, json={"error": {
+            "code": "invalid_request",
+            "message": "Invalid request: " + json.dumps([{
+                "received": "high", "code": "invalid_enum_value",
+                "options": ["standard", "hd"], "path": ["quality"],
+                "message": "Invalid enum value. Expected 'standard' | 'hd', received 'high'",
+            }]),
+        }})
+        self.post.side_effect = [legacy_error, self.image_response()]
+        server.generate_image("test", output_path=str(self.output))
+        initial, retry = self.post.await_args_list
+        self.assertEqual(initial.args, ("http://proxy/v1/images/generations",))
+        self.assertEqual(retry.args, initial.args)
+        self.assertEqual(initial.kwargs["json"]["quality"], "high")
+        self.assertEqual(initial.kwargs["json"]["model"], "gpt-image-2.6-sunburst")
+        self.assertEqual(retry.kwargs["json"], {**initial.kwargs["json"], "quality": "hd"})
+        self.assertEqual(self.output.read_bytes(), PNG)
+
+    def test_legacy_retry_keeps_multipart_files_and_runs_only_once(self):
+        self.post.return_value = httpx.Response(422, json={"error": {
+            "param": "quality", "message": "Quality must be one of: standard, hd",
+        }})
+        with self.assertRaisesRegex(RuntimeError, "422"):
+            server.generate_image(
+                "test", output_path=str(self.output), quality="medium",
+                reference_image_paths=[str(self.reference)],
+            )
+        initial, retry = self.post.await_args_list
+        self.assertEqual(initial.args, ("http://proxy/v1/images/edits",))
+        self.assertEqual(retry.args, initial.args)
+        self.assertEqual(initial.kwargs["data"]["quality"], "medium")
+        self.assertEqual(retry.kwargs, {**initial.kwargs, "data": {
+            **initial.kwargs["data"], "quality": "standard",
+        }})
+        self.assertFalse(self.output.exists())
+
+    def test_unrelated_validation_error_does_not_retry(self):
+        self.post.return_value = httpx.Response(400, json={"error": {
+            "param": "size", "message": "Expected dimensions for standard or hd",
+        }})
+        with self.assertRaisesRegex(RuntimeError, "400"):
+            server.generate_image("test", output_path=str(self.output))
+        self.post.assert_awaited_once()
+
+    def test_explicit_legacy_quality_is_sent_without_conversion(self):
+        server.generate_image("test", output_path=str(self.output), quality="hd")
+        self.post.assert_awaited_once()
+        self.assertEqual(self.post.call_args.kwargs["json"]["quality"], "hd")
+
+    def test_network_proxy_requires_opt_in(self):
+        create_client = httpx.AsyncClient.__init__
+
+        def offline_client(client, *args, **kwargs):
+            create_client(client, *args, **{**kwargs, "trust_env": False})
+
+        with patch.object(httpx.AsyncClient, "__init__", autospec=True, side_effect=offline_client) as init:
+            server.generate_image("direct", output_path=str(self.output))
+            self.assertIs(init.call_args.kwargs["trust_env"], False)
+            with patch.dict("os.environ", {"CODEX_PROXY_TRUST_ENV": "true"}):
+                server.generate_image("proxied", output_path=str(self.root / "proxied.png"))
+            self.assertIs(init.call_args.kwargs["trust_env"], True)
+
     def test_transient_error_retries_same_model_and_uses_retry_after(self):
         self.post.side_effect = [
             httpx.Response(429, headers={"Retry-After": "3"}),
@@ -277,6 +376,24 @@ class GenerateImageTests(unittest.TestCase):
     def test_generated_config_sets_tool_timeout_above_job_deadline(self):
         self.assertIn("tool_timeout_sec = 1200", server.build_mcp_config())
         self.assertGreater(server.MCP_TOOL_TIMEOUT_SECONDS, server.JOB_TIMEOUT_SECONDS)
+
+    def test_generated_config_forwards_environment_names_only(self):
+        sample_values = {
+            "CODEX_PROXY_API_KEY": "example-key-for-test",
+            "CODEX_PROXY_URL": "https://proxy.example.test/v1",
+        }
+        with patch.dict("os.environ", sample_values):
+            config = server.build_mcp_config()
+        env_line = next(line for line in config.splitlines() if line.startswith("env_vars = "))
+        self.assertCountEqual(json.loads(env_line.split(" = ", 1)[1]), [
+            "CODEX_PROXY_URL", "CODEX_PROXY_API_KEY", "CODEX_PROXY_MODEL",
+            "CODEX_PROXY_TRUST_ENV", "CODEX_PROXY_ALLOW_MISSING_MODEL",
+            "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+            "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+            "SSL_CERT_FILE", "SSL_CERT_DIR",
+        ])
+        for value in sample_values.values():
+            self.assertNotIn(value, config)
 
 
 if __name__ == "__main__":

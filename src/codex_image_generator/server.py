@@ -26,6 +26,13 @@ from mcp.types import CallToolResult, TextContent, Tool
 # 默认 Codex 配置路径
 CODEX_CONFIG_PATH = Path.home() / ".codex" / "config.toml"
 TOOL_SECTION = "mcp_servers.image_generator"
+MCP_ENV_VARS = (
+    "CODEX_PROXY_URL", "CODEX_PROXY_API_KEY", "CODEX_PROXY_MODEL",
+    "CODEX_PROXY_TRUST_ENV", "CODEX_PROXY_ALLOW_MISSING_MODEL",
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+    "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+    "SSL_CERT_FILE", "SSL_CERT_DIR",
+)
 
 
 def get_proxy_config():
@@ -36,7 +43,7 @@ def get_proxy_config():
     if not base_url:
         raise ValueError(
             "未设置 CODEX_PROXY_URL 环境变量。\n"
-            "示例：set CODEX_PROXY_URL=http://10.10.17.52:8080/v1"
+            "示例：set CODEX_PROXY_URL=https://proxy.example.com/v1"
         )
     if not api_key:
         raise ValueError(
@@ -57,15 +64,26 @@ MAX_RETRIES = 2
 REQUEST_TIMEOUT_SECONDS = 300
 JOB_TIMEOUT_SECONDS = 1080
 MCP_TOOL_TIMEOUT_SECONDS = 1200
-VALID_QUALITIES = ("auto", "low", "medium", "high", "xhigh", "max")
+LEGACY_QUALITY = {
+    "auto": "standard", "low": "standard", "medium": "standard",
+    "high": "hd", "xhigh": "hd", "max": "hd",
+}
+VALID_QUALITIES = (*LEGACY_QUALITY, "standard", "hd")
 SIZE_PATTERN = re.compile(r"^(?:auto|[1-9]\d{2,4}x[1-9]\d{2,4})$")
+LEGACY_QUALITY_OPTIONS_PATTERN = re.compile(
+    r"\b(?:expected|must be|supported values(?: are)?|allowed values(?: are)?)"
+    r"\s*(?:one of\s*)?:?\s*['\"]?(standard|hd)['\"]?"
+    r"\s*(?:,\s*(?:or\s+)?|\||or\b|and\b)\s*['\"]?(standard|hd)['\"]?"
+    r"\s*(?:\.?$|,\s*(?:but\s+)?(?:got|received)\b)",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
 class ImageResult:
     output_path: str
     revised_prompt: str
-    model: str
+    model: str | None
 
 
 ReferenceImage = tuple[str, bytes, str]
@@ -74,6 +92,10 @@ ReferenceImage = tuple[str, bytes, str]
 def get_model():
     """从环境变量读取模型名，未设置时使用默认模型。"""
     return os.environ.get("CODEX_PROXY_MODEL", DEFAULT_MODEL).strip() or DEFAULT_MODEL
+
+
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
 
 
 def _validate_prompt(prompt: str) -> str:
@@ -132,7 +154,7 @@ async def _fetch_image(
     quality: str,
     reference_images: list[ReferenceImage],
     deadline: float,
-) -> tuple[bytes, str, str]:
+) -> tuple[bytes, str, str | None]:
     base_url, api_key = get_proxy_config()
     model = get_model()
     payload = {
@@ -144,30 +166,48 @@ async def _fetch_image(
     }
     if reference_images:
         url = f"{base_url}/images/edits"
-        request_args = {"data": payload, "files": [("image[]", image) for image in reference_images]}
+        body_key = "data"
+        request_args = {"files": [("image[]", image) for image in reference_images]}
     else:
         url = f"{base_url}/images/generations"
-        request_args = {"json": payload}
+        body_key = "json"
+        request_args = {}
 
     headers = {"Authorization": f"Bearer {api_key}", "Accept": "application/json"}
-    async with httpx.AsyncClient(
-        headers=headers, timeout=httpx.Timeout(REQUEST_TIMEOUT_SECONDS, connect=10), trust_env=False
-    ) as client:
-        for attempt in range(MAX_RETRIES + 1):
+    allow_missing_model = _env_flag("CODEX_PROXY_ALLOW_MISSING_MODEL")
+    trust_env = _env_flag("CODEX_PROXY_TRUST_ENV")
+    legacy_quality = LEGACY_QUALITY.get(quality)
+    attempt = 0
+    try:
+        client = httpx.AsyncClient(
+            headers=headers, timeout=httpx.Timeout(REQUEST_TIMEOUT_SECONDS, connect=10), trust_env=trust_env
+        )
+    except (ValueError, OSError, httpx.InvalidURL):
+        raise RuntimeError("HTTP 客户端配置无效，请检查代理和证书配置") from None
+
+    async with client:
+        while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError("生图工具达到总时限")
             delay = 2**attempt + random.uniform(0, 1)
             try:
                 response = await asyncio.wait_for(
-                    client.post(url, **request_args),
+                    client.post(url, **request_args, **{body_key: payload}),
                     timeout=min(REQUEST_TIMEOUT_SECONDS, remaining),
                 )
+            except httpx.InvalidURL:
+                raise RuntimeError("CODEX_PROXY_URL 无效") from None
             except (asyncio.TimeoutError, httpx.TransportError) as exc:
                 failure = f"代理请求失败 ({type(exc).__name__})"
             else:
                 if response.is_success:
-                    return _parse_image_response(response, model)
+                    return _parse_image_response(response, model, allow_missing_model)
+                if legacy_quality is not None and _rejects_modern_quality(response):
+                    # Only retry a pre-generation validation failure. Keep endpoint, model and inputs.
+                    payload = {**payload, "quality": legacy_quality}
+                    legacy_quality = None
+                    continue
                 failure = _image_http_error(response)
                 if response.status_code != 429 and not 500 <= response.status_code < 600:
                     raise RuntimeError(failure)
@@ -177,32 +217,58 @@ async def _fetch_image(
             if attempt == MAX_RETRIES or time.monotonic() + delay >= deadline:
                 break
             await asyncio.sleep(delay)
+            attempt += 1
 
     raise RuntimeError(f"{model} 生图失败: {failure}")
 
 
-def _image_http_error(response: httpx.Response) -> str:
+def _image_error_fields(response: httpx.Response) -> dict:
     try:
         error = response.json()["error"]
-        code = error.get("code")
-        message = error.get("message")
-    except (ValueError, KeyError, TypeError, AttributeError):
-        code = None
-        message = None
+    except (ValueError, KeyError, TypeError):
+        return {}
+    return error if isinstance(error, dict) else {}
+
+
+def _rejects_modern_quality(response: httpx.Response) -> bool:
+    if response.status_code not in {400, 422}:
+        return False
+    error = _image_error_fields(response)
+    message = error.get("message")
+    if not isinstance(message, str):
+        return False
+    param = error.get("param")
+    if param == "quality":
+        options = LEGACY_QUALITY_OPTIONS_PATTERN.search(message)
+        return options is not None and options[1].lower() != options[2].lower()
+
+    # Some proxies embed the validator's issue list as JSON in the error message.
+    prefix = "Invalid request: "
+    if param is not None or error.get("code") != "invalid_request" or not message.startswith(prefix):
+        return False
+    try:
+        issues = json.loads(message[len(prefix):])
+    except ValueError:
+        return False
+    return isinstance(issues, list) and len(issues) == 1 and (
+        isinstance(issues[0], dict)
+        and issues[0].get("code") == "invalid_enum_value"
+        and issues[0].get("path") == ["quality"]
+        and issues[0].get("options") in (["standard", "hd"], ["hd", "standard"])
+    )
+
+
+def _image_http_error(response: httpx.Response) -> str:
+    code = _image_error_fields(response).get("code")
     detail = f" ({code})" if isinstance(code, str) and re.fullmatch(r"[\w.-]{1,80}", code) else ""
-    if (
-        response.status_code == 400
-        and code == "invalid_request"
-        and isinstance(message, str)
-        and "invalid_enum_value" in message
-        and '"quality"' in message
-        and "Expected 'standard' | 'hd'" in message
-    ):
-        detail += "，代理只接受旧版质量参数 standard/hd，请更新代理以支持 GPT Image 质量参数"
+    if _rejects_modern_quality(response):
+        detail += "，代理拒绝了质量参数"
     return f"Images API 返回 HTTP {response.status_code}{detail}"
 
 
-def _parse_image_response(response: httpx.Response, model: str) -> tuple[bytes, str, str]:
+def _parse_image_response(
+    response: httpx.Response, model: str, allow_missing_model: bool = False
+) -> tuple[bytes, str, str | None]:
     try:
         body = response.json()
     except ValueError as exc:
@@ -210,11 +276,12 @@ def _parse_image_response(response: httpx.Response, model: str) -> tuple[bytes, 
     if not isinstance(body, dict):
         raise RuntimeError("Images API 返回了无效的图片结果")
     reported = body.get("model")
-    if not isinstance(reported, str) or not reported.strip():
-        raise RuntimeError(f"代理未报告实际生图模型，无法验证 {model}，已拒绝保存")
-    if reported != model and not re.fullmatch(re.escape(model) + r"-\d{4}-\d{2}-\d{2}", reported):
-        reported_label = reported if re.fullmatch(r"[\w.:-]{1,120}", reported) else "无效的模型 ID"
-        raise RuntimeError(f"生图模型不匹配，请求 {model}，代理返回 {reported_label}，已拒绝保存")
+    if not allow_missing_model or "model" in body:
+        if not isinstance(reported, str) or not reported.strip():
+            raise RuntimeError(f"代理未报告实际生图模型，无法验证 {model}，已拒绝保存")
+        if reported != model and not re.fullmatch(re.escape(model) + r"-\d{4}-\d{2}-\d{2}", reported):
+            reported_label = reported if re.fullmatch(r"[\w.:-]{1,120}", reported) else "无效的模型 ID"
+            raise RuntimeError(f"生图模型不匹配，请求 {model}，代理返回 {reported_label}，已拒绝保存")
 
     try:
         item = body["data"][0]
@@ -379,6 +446,7 @@ command = {json.dumps(command, ensure_ascii=False)}
     if args_line:
         config += args_line + "\n"
     config += f"startup_timeout_sec = 120\ntool_timeout_sec = {MCP_TOOL_TIMEOUT_SECONDS}\n"
+    config += f"env_vars = {json.dumps(MCP_ENV_VARS)}\n"
     return config
 
 
@@ -398,7 +466,7 @@ def write_codex_config():
 
     if f"[{TOOL_SECTION}]" in existing:
         print(f"配置已存在: {CODEX_CONFIG_PATH}")
-        print("保留现有配置。请确认工具超时与以下模板一致：")
+        print("请参照模板合并工具超时与 env_vars：")
         print(config_text)
         return
 
@@ -521,7 +589,7 @@ async def call_tool(name: str, arguments: dict):
         result = await asyncio.to_thread(_generate_single, **arguments)
         text = (
             f"图片已生成并保存到: {result.output_path}\n"
-            f"代理报告的生图模型: {result.model}"
+            f"{_model_status(result.model)}"
         )
         if result.revised_prompt:
             text += f"\n改写后提示词: {result.revised_prompt}"
@@ -536,7 +604,7 @@ async def call_tool(name: str, arguments: dict):
                 continue
             lines.append(
                 f"[{index}] {result['output_path']}\n"
-                f"代理报告的生图模型: {result['model']}"
+                f"{_model_status(result['model'])}"
             )
             if result["revised_prompt"]:
                 lines.append(f"改写后提示词: {result['revised_prompt']}")
@@ -546,6 +614,12 @@ async def call_tool(name: str, arguments: dict):
         )
 
     return [TextContent(type="text", text=text)]
+
+
+def _model_status(model: str | None) -> str:
+    if model is None:
+        return "代理未报告生图模型，实际模型未验证"
+    return f"代理报告的生图模型: {model}"
 
 
 async def run_mcp_server():
